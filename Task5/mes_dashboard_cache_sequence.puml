@@ -1,0 +1,104 @@
+@startuml
+title Кеширование дашборда операторов MES: чтение списка заказов и запись смены статуса
+
+skinparam backgroundColor #FFFFFF
+skinparam sequenceMessageAlign left
+skinparam roundcorner 6
+skinparam defaultFontName Helvetica
+skinparam defaultFontSize 12
+skinparam sequence {
+  ArrowColor #333333
+  LifeLineBorderColor #999999
+  ParticipantBorderColor #0E7DAD
+  ParticipantBackgroundColor #23A2D9
+  ParticipantFontColor #FFFFFF
+  ActorBorderColor #06315C
+  ActorBackgroundColor #083F75
+  ActorFontColor #333333
+}
+
+actor "Оператор" as OP
+participant "MES\n[React]" as UI
+participant "MES API\n[C#]" as API
+database "Order cache\n[Redis]" as CACHE
+database "MES db\n[PostgreSQL]" as DB
+queue "Messages Queue\n[RabbitMQ]" as MQ
+participant "CRM API\n[Spring Boot]" as CRM
+
+== Прогрев при запуске MES API ==
+
+API -> DB: по одному запросу на каждый статус дашборда
+DB --> API: головы списков и счётчики
+API -> CACHE: SET всех ключей
+note right of API
+Инстанс MES API один: после перезапуска или деплоя
+кеш пуст, и весь поток операторов ушёл бы в MES db —
+ровно в ту базу, которую кеш разгружает.
+end note
+
+== Чтение списка заказов (Cache-Aside) ==
+
+OP -> UI: открывает дашборд, фильтр по статусу
+UI -> API: GET /orders?status=MANUFACTURING_APPROVED&page=1
+API -> CACHE: GET mes:orders:head:{status}:v1
+
+alt Попадание в кеш
+    CACHE --> API: голова списка — 50 самых новых заказов
+else Промах или истёк TTL
+    CACHE --> API: пусто
+    API -> CACHE: SET NX lock:{status}, TTL 5 с
+    note right of API
+    Блокировка single-flight: при промахе в БД
+    идёт один запрос, а не по одному от каждого
+    оператора одновременно.
+    end note
+    API -> DB: SELECT ... WHERE status = ?\nORDER BY created_at DESC LIMIT 50
+    DB --> API: строки
+    API -> CACHE: SET mes:orders:head:{status}:v1, TTL 10 с
+    API -> CACHE: DEL lock:{status}
+end
+
+API -> CACHE: GET mes:orders:count:{status}:v1
+CACHE --> API: счётчики заказов по статусам
+API --> UI: список заказов и счётчики фильтра
+UI --> OP: страница дашборда
+
+note over API, CACHE
+Кешируется только «голова» — первые 50 заказов по каждому статусу
+в порядке убывания даты создания. Переход на дальние страницы
+идёт в MES db напрямую: операторы туда почти не заходят,
+а ключей такая пагинация породила бы неограниченно много.
+end note
+
+== Запись: оператор берёт заказ в работу ==
+
+OP -> UI: «Взять в работу»
+UI -> API: POST /orders/{id}/start
+API -> DB: UPDATE статуса\nMANUFACTURING_APPROVED -> MANUFACTURING_STARTED
+DB --> API: подтверждение
+API -> CACHE: DEL ключей головы и счётчиков\nобоих затронутых статусов
+API -> MQ: публикует событие смены статуса
+API --> UI: подтверждение
+UI --> OP: заказ закреплён за оператором
+
+note over API, CACHE
+Инвалидация выполняется после подтверждения записи в БД.
+Удаление, а не обновление ключа: следующий читатель
+соберёт голову списка заново и получит корректный порядок.
+end note
+
+== Запись: статус пришёл из CRM сообщением ==
+
+CRM -> MQ: MANUFACTURING_APPROVED для заказа
+MQ -> API: доставка сообщения консьюмеру
+API -> DB: обновляет статус заказа
+DB --> API: подтверждение
+API -> CACHE: DEL ключей головы и счётчиков статуса
+note right of API
+Второй путь записи, который легко упустить:
+одобряет заказ к производству CRM, а не MES.
+Без инвалидации на этом шаге новый заказ
+не появится у операторов до истечения TTL.
+end note
+
+@enduml
